@@ -10,20 +10,104 @@ const User = require("../models/User");
 
 async function fleet(req, res) {
   try {
+    /*
+     * ==========================
+     * ACTIVE TRIP STATUSES
+     * ==========================
+     *
+     * These statuses mean the ambulance
+     * is genuinely working on a trip.
+     */
+
+    const activeTripStatuses = [
+      "requested",
+      "waitlisted",
+      "matched",
+      "dispatched",
+      "en_route",
+      "arrived_pickup",
+      "en_route_hospital",
+    ];
+
+    /*
+     * ==========================
+     * LOAD FLEET
+     * ==========================
+     */
+
+    const fleetRows = await Ambulance.find({
+      status: { $ne: "offline" },
+    });
+
+    /*
+     * ==========================
+     * CLEAN STALE ASSIGNMENTS
+     * ==========================
+     *
+     * If an ambulance says "busy" but
+     * there is no active trip using it,
+     * release it.
+     */
+
+    for (const ambulance of fleetRows) {
+      if (ambulance.status === "idle") {
+        continue;
+      }
+
+      const activeTrip = await Trip.findOne({
+        ambulance: ambulance._id,
+        status: {
+          $in: activeTripStatuses,
+        },
+      }).select("_id status");
+
+      if (!activeTrip) {
+        console.log(
+          "[FLEET CLEANUP] Releasing stale ambulance:",
+          ambulance.vehicleNumber,
+          "old status:",
+          ambulance.status
+        );
+
+        ambulance.status = "idle";
+        ambulance.driver = null;
+
+        await ambulance.save();
+      }
+    }
+
+    /*
+     * ==========================
+     * RETURN FRESH FLEET
+     * ==========================
+     */
+
     const ambulances = await Ambulance.find({
       status: { $ne: "offline" },
-    }).populate("operator", "name type");
+    })
+      .populate(
+        "operator",
+        "name type"
+      )
+      .populate(
+        "driver",
+        "name email phone"
+      );
 
-    return res.json({ ambulances });
+    return res.json({
+      ambulances,
+    });
   } catch (err) {
-    console.error("[dispatch] fleet error:", err);
+    console.error(
+      "[dispatch] fleet error:",
+      err
+    );
 
     return res.status(500).json({
       message: "Could not load fleet",
     });
   }
 }
-
 /*
  * ==========================
  * AVAILABLE DRIVERS
@@ -98,31 +182,39 @@ async function activeTrips(req, res) {
 
 async function driverActiveTrip(req, res) {
   try {
-    const ambulance = await Ambulance.findOne({
+    const driverAmbulances = await Ambulance.find({
       driver: req.user.sub,
-      status: {
-        $in: [
-          "dispatched",
-          "en_route",
-          "stale",
-        ],
-      },
-    }).populate(
-      "operator",
-      "name type verified"
-    );
+    }).populate("operator", "name type verified");
 
-    if (!ambulance) {
+    if (!driverAmbulances.length) {
       return res.json({
         trip: null,
         ambulance: null,
       });
     }
 
+    const ambulanceIds = driverAmbulances.map(
+      (ambulance) => ambulance._id
+    );
+
+    /*
+     * IMPORTANT:
+     * Do not rely only on ambulance.status.
+     *
+     * A trip can already be assigned even if the ambulance
+     * status became stale/inconsistent.
+     */
+
     const trip = await Trip.findOne({
-      ambulance: ambulance._id,
+      ambulance: {
+        $in: ambulanceIds,
+      },
+
       status: {
         $in: [
+          "requested",
+          "waitlisted",
+          "matched",
           "dispatched",
           "en_route",
           "arrived_pickup",
@@ -130,29 +222,31 @@ async function driverActiveTrip(req, res) {
         ],
       },
     })
-      .populate("patient", "name phone")
-      .populate(
-        "hospital",
-        "name address phone"
-      )
+      .populate("patient", "name phone email")
+      .populate("hospital", "name address phone")
       .populate({
         path: "ambulance",
         populate: {
           path: "driver",
           select: "name email phone",
         },
+      })
+      .sort({
+        updatedAt: -1,
       });
 
     if (!trip) {
       return res.json({
         trip: null,
-        ambulance: null,
+        ambulance: driverAmbulances[0],
       });
     }
 
     return res.json({
       trip,
-      ambulance,
+      ambulance:
+        trip.ambulance ||
+        driverAmbulances[0],
     });
   } catch (err) {
     console.error(
@@ -171,7 +265,6 @@ async function driverActiveTrip(req, res) {
  * ASSIGN AMBULANCE
  * ==========================
  */
-
 async function assignAmbulance(req, res) {
   try {
     const {
@@ -232,19 +325,6 @@ async function assignAmbulance(req, res) {
 
     /*
      * ==========================
-     * ALREADY ASSIGNED CHECK
-     * ==========================
-     */
-
-    if (trip.ambulance) {
-      return res.status(409).json({
-        message:
-          "An ambulance is already assigned to this trip",
-      });
-    }
-
-    /*
-     * ==========================
      * FIND AMBULANCE
      * ==========================
      */
@@ -257,19 +337,6 @@ async function assignAmbulance(req, res) {
     if (!ambulance) {
       return res.status(404).json({
         message: "Ambulance not found",
-      });
-    }
-
-    /*
-     * ==========================
-     * AMBULANCE AVAILABILITY
-     * ==========================
-     */
-
-    if (ambulance.status !== "idle") {
-      return res.status(409).json({
-        message:
-          "Ambulance is not available",
       });
     }
 
@@ -294,9 +361,323 @@ async function assignAmbulance(req, res) {
     }
 
     /*
-     * ==========================
-     * DRIVER ACTIVE ASSIGNMENT
-     * ==========================
+     * ==================================================
+     * ALREADY ASSIGNED RECOVERY
+     * ==================================================
+     *
+     * THIS FIXES YOUR 409 PROBLEM.
+     *
+     * If the trip already contains the SAME ambulance,
+     * we do NOT return 409.
+     *
+     * We restore the assignment and resend the socket
+     * events so the driver and patient receive the trip.
+     */
+
+    if (trip.ambulance) {
+
+      /*
+       * Different ambulance is already assigned.
+       * That is a genuine conflict.
+       */
+
+      if (
+        String(trip.ambulance) !==
+        String(ambulance._id)
+      ) {
+        return res.status(409).json({
+          message:
+            "An ambulance is already assigned to this trip",
+        });
+      }
+
+      /*
+       * SAME ambulance.
+       *
+       * Repair/normalize the driver assignment.
+       */
+
+      if (
+        ambulance.driver &&
+        String(ambulance.driver) !==
+          String(driver._id)
+      ) {
+
+        /*
+         * Check whether the previous driver
+         * actually has another active trip.
+         */
+
+        const oldDriverAmbulances =
+          await Ambulance.find({
+            driver: ambulance.driver,
+          }).select("_id");
+
+        const oldDriverAmbulanceIds =
+          oldDriverAmbulances.map(
+            (item) => item._id
+          );
+
+        let oldDriverActiveTrip = null;
+
+        if (
+          oldDriverAmbulanceIds.length
+        ) {
+          oldDriverActiveTrip =
+            await Trip.findOne({
+              _id: {
+                $ne: trip._id,
+              },
+
+              ambulance: {
+                $in:
+                  oldDriverAmbulanceIds,
+              },
+
+              status: {
+                $in: [
+                  "requested",
+                  "waitlisted",
+                  "matched",
+                  "dispatched",
+                  "en_route",
+                  "arrived_pickup",
+                  "en_route_hospital",
+                ],
+              },
+            });
+        }
+
+        if (oldDriverActiveTrip) {
+          return res.status(409).json({
+            message:
+              "Ambulance is already being used by another active trip",
+          });
+        }
+      }
+
+      /*
+       * Restore assignment.
+       */
+
+      ambulance.driver =
+        driver._id;
+
+      ambulance.status =
+        "dispatched";
+
+      trip.status =
+        "dispatched";
+
+      if (!trip.dispatchedAt) {
+        trip.dispatchedAt =
+          new Date();
+      }
+
+      /*
+       * Manual assignment means the
+       * automatic-dispatch timer is finished.
+       */
+
+      trip.autoDispatchAt =
+        null;
+
+      await ambulance.save();
+      await trip.save();
+
+      /*
+       * ==========================
+       * POPULATE AMBULANCE
+       * ==========================
+       */
+
+      await ambulance.populate([
+        {
+          path: "operator",
+          select:
+            "name type verified",
+        },
+
+        {
+          path: "driver",
+          select:
+            "name email phone",
+        },
+      ]);
+
+      /*
+       * ==========================
+       * POPULATE TRIP
+       * ==========================
+       */
+
+      await trip.populate([
+        {
+          path: "patient",
+          select:
+            "name phone email",
+        },
+
+        {
+          path: "hospital",
+          select:
+            "name address phone",
+        },
+
+        {
+          path: "ambulance",
+
+          populate: {
+            path: "driver",
+            select:
+              "name email phone",
+          },
+        },
+      ]);
+
+      /*
+       * ==========================
+       * SOCKET
+       * ==========================
+       */
+
+      const io =
+        req.app.get("io");
+
+      /*
+       * Dispatcher
+       */
+
+      io?.to("dispatcher").emit(
+        "trip:assigned",
+        {
+          tripId: trip._id,
+          ambulanceId:
+            ambulance._id,
+          trip,
+          ambulance,
+        }
+      );
+
+      /*
+       * Patient
+       */
+
+      io?.to(
+        `trip:${trip._id}`
+      ).emit(
+        "trip:status",
+        {
+          tripId: trip._id,
+          status: "dispatched",
+          trip,
+          ambulance,
+        }
+      );
+
+      /*
+       * Compatibility event.
+       */
+
+      io?.to(
+        `trip:${trip._id}`
+      ).emit(
+        "trip:matched",
+        {
+          tripId: trip._id,
+          status: "dispatched",
+          trip,
+          ambulance,
+        }
+      );
+
+      /*
+       * Driver
+       *
+       * This is what makes the driver's
+       * dashboard receive the assignment.
+       */
+
+      io?.to(
+        `driver:${driver._id}`
+      ).emit(
+        "trip:assigned",
+        {
+          tripId: trip._id,
+          ambulance,
+          trip,
+        }
+      );
+
+      return res.json({
+        message:
+          "Existing ambulance assignment restored successfully",
+
+        trip,
+
+        ambulance,
+      });
+    }
+
+    /*
+     * ==================================================
+     * AMBULANCE AVAILABILITY
+     * ==================================================
+     */
+
+    if (
+      ambulance.status !== "idle"
+    ) {
+
+      /*
+       * Don't blindly reject because of a stale
+       * ambulance status.
+       *
+       * First check whether there is an actual
+       * active trip using this ambulance.
+       */
+
+      const ambulanceActiveTrip =
+        await Trip.findOne({
+          ambulance:
+            ambulance._id,
+
+          status: {
+            $in: [
+              "requested",
+              "waitlisted",
+              "matched",
+              "dispatched",
+              "en_route",
+              "arrived_pickup",
+              "en_route_hospital",
+            ],
+          },
+        });
+
+      if (ambulanceActiveTrip) {
+        return res.status(409).json({
+          message:
+            "Ambulance is not available",
+        });
+      }
+
+      /*
+       * No active trip means the status
+       * is stale. Reset it.
+       */
+
+      ambulance.driver =
+        null;
+
+      ambulance.status =
+        "idle";
+    }
+
+    /*
+     * ==================================================
+     * DRIVER ACTIVE ASSIGNMENT CHECK
+     * ==================================================
      */
 
     const driverAmbulances =
@@ -310,13 +691,16 @@ async function assignAmbulance(req, res) {
       );
 
     if (
-      driverAmbulanceIds.length > 0
+      driverAmbulanceIds.length
     ) {
+
       const existingTrip =
         await Trip.findOne({
           ambulance: {
-            $in: driverAmbulanceIds,
+            $in:
+              driverAmbulanceIds,
           },
+
           status: {
             $in: [
               "requested",
@@ -344,25 +728,33 @@ async function assignAmbulance(req, res) {
      * ==========================
      */
 
-    ambulance.driver = driver._id;
-    ambulance.status = "dispatched";
+    ambulance.driver =
+      driver._id;
+
+    ambulance.status =
+      "dispatched";
 
     /*
      * ==========================
-     * ASSIGN AMBULANCE TO TRIP
+     * ASSIGN AMBULANCE
      * ==========================
      */
 
-    trip.ambulance = ambulance._id;
-    trip.status = "dispatched";
-    trip.dispatchedAt = new Date();
+    trip.ambulance =
+      ambulance._id;
+
+    trip.status =
+      "dispatched";
+
+    trip.dispatchedAt =
+      new Date();
 
     /*
-     * Manual dispatcher assignment
-     * cancels the automatic-dispatch timer.
+     * Stop automatic dispatch.
      */
 
-    trip.autoDispatchAt = null;
+    trip.autoDispatchAt =
+      null;
 
     /*
      * ==========================
@@ -371,11 +763,17 @@ async function assignAmbulance(req, res) {
      */
 
     trip.events.push({
-      type: "ambulance:assigned",
+      type:
+        "ambulance:assigned",
+
       payload: {
-        ambulanceId: ambulance._id,
-        driverId: driver._id,
+        ambulanceId:
+          ambulance._id,
+
+        driverId:
+          driver._id,
       },
+
       at: new Date(),
     });
 
@@ -386,6 +784,7 @@ async function assignAmbulance(req, res) {
      */
 
     await ambulance.save();
+
     await trip.save();
 
     /*
@@ -397,11 +796,14 @@ async function assignAmbulance(req, res) {
     await ambulance.populate([
       {
         path: "operator",
-        select: "name type verified",
+        select:
+          "name type verified",
       },
+
       {
         path: "driver",
-        select: "name email phone",
+        select:
+          "name email phone",
       },
     ]);
 
@@ -409,62 +811,64 @@ async function assignAmbulance(req, res) {
      * ==========================
      * POPULATE TRIP
      * ==========================
-     *
-     * This is important.
-     *
-     * Driver needs patient information
-     * immediately from Socket.IO.
      */
 
     await trip.populate([
       {
         path: "patient",
-        select: "name phone email",
+        select:
+          "name phone email",
       },
+
       {
         path: "hospital",
-        select: "name address phone",
+        select:
+          "name address phone",
       },
+
       {
         path: "ambulance",
+
         populate: {
           path: "driver",
-          select: "name email phone",
+
+          select:
+            "name email phone",
         },
       },
     ]);
 
     /*
      * ==========================
-     * SOCKET EVENTS
+     * SOCKET
      * ==========================
      */
 
-    const io = req.app.get("io");
+    const io =
+      req.app.get("io");
 
     /*
-     * ==========================
-     * DISPATCHER
-     * ==========================
+     * Dispatcher
      */
 
     io?.to("dispatcher").emit(
       "trip:assigned",
       {
         tripId: trip._id,
-        ambulanceId: ambulance._id,
+        ambulanceId:
+          ambulance._id,
         trip,
         ambulance,
       }
     );
 
     /*
-     * ==========================
-     * PATIENT / TRIP ROOM
-     * ==========================
+     * Patient
      */
 
-    io?.to(`trip:${trip._id}`).emit(
+    io?.to(
+      `trip:${trip._id}`
+    ).emit(
       "trip:status",
       {
         tripId: trip._id,
@@ -475,20 +879,33 @@ async function assignAmbulance(req, res) {
     );
 
     /*
-     * ==========================
-     * DRIVER
-     * ==========================
-     *
-     * This is the important real-time
-     * assignment event.
+     * Driver
      */
 
-    io?.to(`driver:${driver._id}`).emit(
+    io?.to(
+      `driver:${driver._id}`
+    ).emit(
       "trip:assigned",
       {
         tripId: trip._id,
         ambulance,
         trip,
+      }
+    );
+
+    /*
+     * Compatibility event.
+     */
+
+    io?.to(
+      `trip:${trip._id}`
+    ).emit(
+      "trip:matched",
+      {
+        tripId: trip._id,
+        status: "dispatched",
+        trip,
+        ambulance,
       }
     );
 
@@ -501,10 +918,14 @@ async function assignAmbulance(req, res) {
     return res.json({
       message:
         "Ambulance and driver assigned successfully",
+
       trip,
+
       ambulance,
     });
+
   } catch (err) {
+
     console.error(
       "[dispatch] assignment error:",
       err
@@ -838,6 +1259,30 @@ async function updateTripStatus(
 
     /*
      * ==========================
+     * VALID STATUS
+     * ==========================
+     */
+
+    const allowedStatuses = [
+      "requested",
+      "waitlisted",
+      "matched",
+      "dispatched",
+      "en_route",
+      "arrived_pickup",
+      "en_route_hospital",
+      "handed_off",
+      "cancelled",
+    ];
+
+    if (!allowedStatuses.includes(status)) {
+      return res.status(400).json({
+        message: "Invalid trip status",
+      });
+    }
+
+    /*
+     * ==========================
      * FIND TRIP
      * ==========================
      */
@@ -911,7 +1356,7 @@ async function updateTripStatus(
 
     /*
      * ==========================
-     * CANCEL
+     * CANCEL TRIP
      * ==========================
      */
 
@@ -921,7 +1366,7 @@ async function updateTripStatus(
       trip.status = "cancelled";
 
       /*
-       * Release ambulance and driver.
+       * Release ambulance + driver.
        */
 
       if (trip.ambulance) {
@@ -942,7 +1387,7 @@ async function updateTripStatus(
       await trip.save();
 
       /*
-       * Populate before returning.
+       * Populate updated trip.
        */
 
       await trip.populate([
@@ -963,13 +1408,16 @@ async function updateTripStatus(
         },
       ]);
 
-      const io = req.app.get("io");
+      const io =
+        req.app.get("io");
 
       /*
-       * Patient
+       * Patient.
        */
 
-      io?.to(`trip:${trip._id}`).emit(
+      io?.to(
+        `trip:${trip._id}`
+      ).emit(
         "trip:status",
         {
           tripId: trip._id,
@@ -979,7 +1427,7 @@ async function updateTripStatus(
       );
 
       /*
-       * Dispatcher
+       * Dispatcher.
        */
 
       io?.to("dispatcher").emit(
@@ -991,6 +1439,33 @@ async function updateTripStatus(
         }
       );
 
+      /*
+       * Fresh fleet.
+       */
+
+      const fleetAmbulances =
+        await Ambulance.find({
+          status: {
+            $ne: "offline",
+          },
+        })
+          .populate(
+            "operator",
+            "name type"
+          )
+          .populate(
+            "driver",
+            "name email phone"
+          );
+
+      io?.to("dispatcher").emit(
+        "fleet:update",
+        {
+          ambulances:
+            fleetAmbulances,
+        }
+      );
+
       return res.json({
         trip,
       });
@@ -998,14 +1473,14 @@ async function updateTripStatus(
 
     /*
      * ==========================
-     * NORMAL STATUS
+     * NORMAL STATUS UPDATE
      * ==========================
      */
 
     trip.status = status;
 
     /*
-     * Update hospital if provided.
+     * Update hospital.
      */
 
     if (hospital) {
@@ -1027,8 +1502,17 @@ async function updateTripStatus(
 
     /*
      * ==========================
-     * HANDED OFF
+     * HANDED OFF / COMPLETE
      * ==========================
+     *
+     * This is the important part.
+     *
+     * When dispatcher presses
+     * "Complete & release":
+     *
+     * Trip -> handed_off
+     * Ambulance -> idle
+     * Driver -> unassigned
      */
 
     if (
@@ -1036,10 +1520,6 @@ async function updateTripStatus(
     ) {
       trip.handedOffAt =
         new Date();
-
-      /*
-       * Release ambulance and driver.
-       */
 
       if (trip.ambulance) {
         await Ambulance.findByIdAndUpdate(
@@ -1069,17 +1549,6 @@ async function updateTripStatus(
      * ==========================
      * POPULATE UPDATED TRIP
      * ==========================
-     *
-     * This is important for:
-     *
-     * Start trip
-     * Arrived pickup
-     * Hospital journey
-     * Handoff
-     *
-     * The frontend receives the patient,
-     * hospital and driver information
-     * together with the updated status.
      */
 
     await trip.populate([
@@ -1100,7 +1569,8 @@ async function updateTripStatus(
       },
     ]);
 
-    const io = req.app.get("io");
+    const io =
+      req.app.get("io");
 
     /*
      * ==========================
@@ -1108,7 +1578,9 @@ async function updateTripStatus(
      * ==========================
      */
 
-    io?.to(`trip:${trip._id}`).emit(
+    io?.to(
+      `trip:${trip._id}`
+    ).emit(
       "trip:status",
       {
         tripId: trip._id,
@@ -1134,13 +1606,66 @@ async function updateTripStatus(
 
     /*
      * ==========================
+     * REFRESH FLEET
+     * ==========================
+     *
+     * Especially important after
+     * handed_off.
+     */
+
+    if (
+      status === "handed_off"
+    ) {
+      const fleetAmbulances =
+        await Ambulance.find({
+          status: {
+            $ne: "offline",
+          },
+        })
+          .populate(
+            "operator",
+            "name type"
+          )
+          .populate(
+            "driver",
+            "name email phone"
+          );
+
+      io?.to("dispatcher").emit(
+        "fleet:update",
+        {
+          ambulances:
+            fleetAmbulances,
+        }
+      );
+
+      /*
+       * Also emit the alternate
+       * fleet event used by the
+       * updated dashboard.
+       */
+
+      io?.to("dispatcher").emit(
+        "fleet:updated",
+        {
+          ambulances:
+            fleetAmbulances,
+        }
+      );
+    }
+
+    /*
+     * ==========================
      * HOSPITAL
      * ==========================
      */
 
     if (trip.hospital) {
       io?.to(
-        `hospital:${trip.hospital._id || trip.hospital}`
+        `hospital:${
+          trip.hospital._id ||
+          trip.hospital
+        }`
       ).emit(
         "hospital:pre_alert",
         {
